@@ -1,14 +1,15 @@
 #!/bin/bash
 # Delete VM and network cleanup script
 #
-# This script safely removes a single VM and its dedicated network:
-# - detects the specific network used by this VM
-# - checks if any other VMs are using the network before deletion
-# - checks and deletes any VM snapshots before removal
-# - deletes the VM and its associated qcow2 disk
-# - removes the VM's dedicated network
-# - cleans up UFW rules specific to this VM's network
-# - ensures no impact on other VMs in the system
+# This script removes a single VM and its dedicated libvirt network:
+# - detects the VM's network, bridge and subnet (read from libvirt XML, works for stopped networks)
+# - refuses to continue if another VM uses the network or depends on the VM's disk
+# - shows exactly what will be deleted and requires typing the VM name to confirm
+# - stops the VM, deletes its snapshots, undefines it and deletes its qcow2 disk(s)
+#   (only .qcow2 files inside the libvirt images directory; ISOs and other files are never touched)
+# - destroys and undefines the network, removes leftover dnsmasq files
+# - removes the UFW rules that belong to the network (matched by bridge, network name or subnet)
+# - verifies the result, including that the libvirt hook removed its FORWARD rules
 #
 # Usage: make script executable and run:
 # chmod +x delete_vm_and_cleanup.sh
@@ -16,74 +17,166 @@
 #
 # -------------------------------------------------------------------------------
 
-# Exit on any error
-set -e
+# No "set -e": cleanup must keep going after a partial failure, so every step is checked explicitly
+set -uo pipefail
 
-# Create log directory and file
+IMAGES_DIR="/var/lib/libvirt/images"
+DNSMASQ_DIR="/var/lib/libvirt/dnsmasq"
 LOG_DIR="/var/log/vm_management"
 LOG_FILE="$LOG_DIR/vm_cleanup_$(date +%Y%m%d_%H%M%S).log"
 
-# Ensure log directory exists with proper permissions
-mkdir -p "$LOG_DIR"
-chmod 755 "$LOG_DIR"
-
-# Initialize the log file
-touch "$LOG_FILE"
-
-# Set up cleanup trap for temp files
-trap 'echo "Script terminated. Log file: $LOG_FILE"' EXIT INT TERM
-
-# Function to print formatted messages
-print_msg() {
-    local type=$1
-    local message=$2
-    
-    case $type in
-        info)
-            echo "[INFO] $message"
-            echo "[INFO] $message" >> "$LOG_FILE"
-            ;;
-        success)
-            echo "[SUCCESS] $message"
-            echo "[SUCCESS] $message" >> "$LOG_FILE"
-            ;;
-        warning)
-            echo "[WARNING] $message" >&2
-            echo "[WARNING] $message" >> "$LOG_FILE"
-            ;;
-        error)
-            echo "[ERROR] $message" >&2
-            echo "[ERROR] $message" >> "$LOG_FILE"
-            ;;
-    esac
-}
-
-# Log script start and command line
-echo "====== VM Cleanup Script Started at $(date) ======" > "$LOG_FILE"
-echo "Command: $0 $*" >> "$LOG_FILE"
-print_msg info "Script started. Logging to $LOG_FILE"
-
 # Check for root privileges
 if [ "$EUID" -ne 0 ]; then
-    print_msg error "Please run this script as root or with sudo"
+    echo "[ERROR] Please run this script as root or with sudo" >&2
     exit 1
 fi
 
+mkdir -p "$LOG_DIR"
+chmod 750 "$LOG_DIR"
+: > "$LOG_FILE"
+chmod 640 "$LOG_FILE"
+trap 'echo "Log file: $LOG_FILE"' EXIT
+
+# -------------------------------------------------------------------------------
+# Helpers
+
+# Print a formatted message to the terminal and the log
+print_msg() {
+    local type=$1
+    local message=$2
+    local line
+    case $type in
+        info)    line="[INFO] $message" ;;
+        success) line="[SUCCESS] $message" ;;
+        warning) line="[WARNING] $message" ;;
+        error)   line="[ERROR] $message" ;;
+        *)       line="$message" ;;
+    esac
+    if [ "$type" = warning ] || [ "$type" = error ]; then
+        echo "$line" >&2
+    else
+        echo "$line"
+    fi
+    echo "$line" >> "$LOG_FILE"
+}
+
+# Print a plain line to the terminal and the log
+say() {
+    echo "$1"
+    echo "$1" >> "$LOG_FILE"
+}
+
+# Escape a string for use inside an extended regex
+ere_escape() {
+    sed 's/[].[\\^$*+?(){}|]/\\&/g' <<< "$1"
+}
+
+# Convert a prefix length (24) to a netmask (255.255.255.0)
+prefix_to_mask() {
+    local p=$1 i bits m=""
+    for i in 0 1 2 3; do
+        if [ "$p" -ge 8 ]; then
+            bits=255
+            p=$((p - 8))
+        elif [ "$p" -gt 0 ]; then
+            bits=$((256 - (1 << (8 - p))))
+            p=0
+        else
+            bits=0
+        fi
+        m+="${m:+.}$bits"
+    done
+    echo "$m"
+}
+
+# Convert a netmask (255.255.255.0) to a prefix length (24)
+mask_to_prefix() {
+    local a b c d octet bits=0
+    IFS=. read -r a b c d <<< "$1"
+    for octet in "$a" "$b" "$c" "$d"; do
+        octet=$((10#$octet))
+        while [ "$octet" -gt 0 ]; do
+            bits=$((bits + (octet & 1)))
+            octet=$((octet >> 1))
+        done
+    done
+    echo "$bits"
+}
+
+# Print the network address in CIDR form for an address and a netmask
+get_subnet() {
+    local ip=$1 mask=$2 i
+    local -a ipo=() mo=() no=()
+    IFS=. read -r -a ipo <<< "$ip"
+    IFS=. read -r -a mo <<< "$mask"
+    for i in 0 1 2 3; do
+        no[i]=$((10#${ipo[i]} & 10#${mo[i]}))
+    done
+    echo "${no[0]}.${no[1]}.${no[2]}.${no[3]}/$(mask_to_prefix "$mask")"
+}
+
+# Succeeds if a defined libvirt network (other than the one just removed) uses this bridge name
+bridge_used_by_defined_network() {
+    local bridge=$1 net b
+    while read -r net; do
+        [ -n "$net" ] || continue
+        b=$(virsh net-dumpxml "$net" 2>/dev/null | sed -nE "s/.*<bridge name='([^']+)'.*/\1/p" | head -n1)
+        if [ "$b" = "$bridge" ]; then
+            return 0
+        fi
+    done < <(virsh net-list --all --name 2>/dev/null)
+    return 1
+}
+
+# Succeeds if a UFW rule line belongs to this VM's network (uses PAT_* set later)
+rule_matches() {
+    local text=$1
+    if [ -n "$PAT_BRIDGE" ] && grep -qE "$PAT_BRIDGE" <<< "$text"; then return 0; fi
+    if [ -n "$PAT_NET" ] && grep -qE "$PAT_NET" <<< "$text"; then return 0; fi
+    if [ -n "$PAT_SUBNET" ] && grep -qE "$PAT_SUBNET" <<< "$text"; then return 0; fi
+    return 1
+}
+
+# Fill UFW_MATCH_NUMS and UFW_MATCH_TEXT with the rules that belong to this network
+collect_ufw_rules() {
+    UFW_MATCH_NUMS=()
+    UFW_MATCH_TEXT=()
+    local status line num text
+    status=$(ufw status numbered 2>/dev/null) || return 0
+    while IFS= read -r line; do
+        # Rule lines look like "[ 1] ..." or "[12] ..."
+        if [[ "$line" =~ ^\[[[:space:]]*([0-9]+)\][[:space:]]*(.*)$ ]]; then
+            num="${BASH_REMATCH[1]}"
+            text="${BASH_REMATCH[2]}"
+            if rule_matches "$text"; then
+                UFW_MATCH_NUMS+=("$num")
+                UFW_MATCH_TEXT+=("$text")
+            fi
+        fi
+    done <<< "$status"
+}
+
+log_msg="Command: $0 $*"
+echo "====== VM Cleanup Script Started at $(date) ======" >> "$LOG_FILE"
+echo "$log_msg" >> "$LOG_FILE"
+
 # Check for required commands
-for cmd in virsh dig ip sysctl ufw grep awk file; do
+for cmd in virsh qemu-img ufw grep awk sed realpath; do
     if ! command -v "$cmd" &>/dev/null; then
         print_msg error "$cmd command not found. Please install required dependencies."
         exit 1
     fi
 done
 
-# Parse command line arguments
+# -------------------------------------------------------------------------------
+# Parse and validate arguments
+
 VM_NAME=""
 
 while [[ $# -gt 0 ]]; do
     case $1 in
         --vm)
-            if [[ -z $2 || $2 == --* ]]; then
+            if [[ -z "${2:-}" || "${2:-}" == --* ]]; then
                 print_msg error "Missing VM name after --vm"
                 exit 1
             fi
@@ -98,614 +191,445 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Validate that VM name was specified
 if [ -z "$VM_NAME" ]; then
     print_msg error "Please specify a VM name using --vm"
     echo "Usage: sudo $0 --vm <VM_name>"
     exit 1
 fi
 
-# Check if VM exists
+if [[ ! "$VM_NAME" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,62}$ ]]; then
+    print_msg error "VM name must be 1-63 characters: letters, numbers, dashes, underscores, not starting with a dash"
+    exit 1
+fi
+
+# The confirmation prompt needs a terminal (there is deliberately no way to skip it)
+if [ ! -t 0 ]; then
+    print_msg error "This script asks for confirmation and must be run from an interactive terminal"
+    exit 1
+fi
+
+if ! virsh list --all &>/dev/null; then
+    print_msg error "Cannot query libvirt. Is libvirtd running?"
+    exit 1
+fi
+
 if ! virsh dominfo "$VM_NAME" &>/dev/null; then
-    print_msg warning "VM '$VM_NAME' does not exist or is not defined in libvirt"
-    print_msg info "Please check the VM name and try again"
+    print_msg error "VM '$VM_NAME' does not exist in libvirt"
     print_msg info "Available VMs:"
     virsh list --all | tee -a "$LOG_FILE"
     exit 1
 fi
 
-print_msg info "Starting deletion process for VM: $VM_NAME"
+# -------------------------------------------------------------------------------
+# Inspect the VM: network, other VMs, disks, snapshots
 
-# Detect the networks for this VM
-print_msg info "Detecting network interfaces for VM '$VM_NAME'..."
-VM_NETWORKS=()
-VM_NETWORK_TYPES=()
+VM_STATE=$(virsh domstate "$VM_NAME" 2>/dev/null || echo "unknown")
 
-# Get all network interfaces for this VM
-while read -r if_line; do
-    # Skip empty lines and headers
-    if [ -z "$if_line" ] || [[ "$if_line" == *"Interface"* ]]; then
-        continue
-    fi
-    
-    # Extract interface type and source
-    if_type=$(echo "$if_line" | awk '{print $2}')
-    if_source=$(echo "$if_line" | awk '{print $3}')
-    
-    # Record all network interfaces
-    if [ "$if_type" = "network" ]; then
-        VM_NETWORKS+=("$if_source")
-        VM_NETWORK_TYPES+=("$if_type")
-        print_msg info "Found network interface: $if_source (type: $if_type)"
-    fi
-done < <(virsh domiflist "$VM_NAME" 2>/dev/null)
+mapfile -t VM_NETWORKS < <(virsh domiflist "$VM_NAME" 2>/dev/null | awk 'NR>2 && $2=="network" {print $3}' | sort -u)
 
-# No networks found for VM
-if [ ${#VM_NETWORKS[@]} -eq 0 ]; then
-    print_msg warning "No networks found for VM '$VM_NAME'. Cannot proceed with cleanup."
-    print_msg info "VM network information:"
-    virsh domiflist "$VM_NAME" | tee -a "$LOG_FILE"
-    exit 1
-fi
-
-# If multiple networks found, warn user and exit
+NETWORK=""
+SKIP_NETWORK=false
 if [ ${#VM_NETWORKS[@]} -gt 1 ]; then
-    print_msg error "Multiple networks found for VM '$VM_NAME': ${VM_NETWORKS[*]}"
-    print_msg error "Each VM should have exactly one dedicated network. This situation is unexpected."
-    print_msg info "Please manually inspect and clean up the networks:"
-    for net in "${VM_NETWORKS[@]}"; do
-        print_msg info "  - $net"
-    done
-    print_msg info "To delete a network: virsh net-destroy NETWORK_NAME && virsh net-undefine NETWORK_NAME"
+    print_msg error "VM '$VM_NAME' uses several networks: ${VM_NETWORKS[*]}"
+    print_msg error "Each VM should have exactly one dedicated network. Inspect and clean up manually."
     exit 1
-else
-    # Single network found
-    SELECTED_NETWORK="${VM_NETWORKS[0]}"
-    SELECTED_TYPE="${VM_NETWORK_TYPES[0]}"
-    print_msg success "Found network for this VM: $SELECTED_NETWORK"
-fi
-
-# Skip the default network
-if [ "$SELECTED_NETWORK" = "default" ]; then
-    print_msg warning "The VM is using the default network."
-    print_msg warning "Will not delete the default network for safety reasons."
-    SKIP_NETWORK_CLEANUP=true
-else
-    # Check if any other VMs are using this network
-    print_msg info "Checking if other VMs are using network '$SELECTED_NETWORK'..."
-    
-    # Get all VMs
-    ALL_VMS=$(virsh list --all --name 2>/dev/null) || {
-        print_msg error "Failed to get list of VMs"
+elif [ ${#VM_NETWORKS[@]} -eq 1 ]; then
+    NETWORK="${VM_NETWORKS[0]}"
+    if [[ ! "$NETWORK" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]; then
+        print_msg error "Unexpected network name '$NETWORK', refusing to continue"
         exit 1
-    }
-    OTHER_VM_USING_NETWORK=false
-    OTHER_VMS_USING_NETWORK=()
-    
-    for other_vm in $ALL_VMS; do
-        # Skip the VM to be deleted
-        if [ "$other_vm" = "$VM_NAME" ]; then
-            continue
-        fi
-        
-        # Check if this VM uses another network
-        if virsh domiflist "$other_vm" 2>/dev/null | grep -q "$SELECTED_NETWORK"; then
-            OTHER_VM_USING_NETWORK=true
-            OTHER_VMS_USING_NETWORK+=("$other_vm")
+    fi
+    if [ "$NETWORK" = "default" ]; then
+        print_msg warning "The VM uses the default network. The network and its rules will not be touched."
+        SKIP_NETWORK=true
+    fi
+else
+    print_msg warning "VM '$VM_NAME' has no libvirt network interface, only the VM and its disks will be removed"
+    SKIP_NETWORK=true
+fi
+
+mapfile -t OTHER_VMS < <(virsh list --all --name 2>/dev/null | sed '/^$/d' | grep -vxF -- "$VM_NAME" || true)
+
+# Refuse if another VM uses the network
+if [ -n "$NETWORK" ] && [ "$SKIP_NETWORK" = false ]; then
+    SHARING=()
+    for other in "${OTHER_VMS[@]}"; do
+        if virsh domiflist "$other" 2>/dev/null | awk -v n="$NETWORK" 'NR>2 && $2=="network" && $3==n {found=1} END {exit !found}'; then
+            SHARING+=("$other")
         fi
     done
-    
-    if [ "$OTHER_VM_USING_NETWORK" = true ]; then
-        print_msg error "Network '$SELECTED_NETWORK' is used by other VMs: ${OTHER_VMS_USING_NETWORK[*]}"
-        print_msg error "Each VM should have its own dedicated network. This situation is unexpected."
-        print_msg info "To safely proceed, first delete the other VMs using this network: ${OTHER_VMS_USING_NETWORK[*]}"
+    if [ ${#SHARING[@]} -gt 0 ]; then
+        print_msg error "Network '$NETWORK' is also used by: ${SHARING[*]}"
+        print_msg error "Each VM should have its own network. Delete or move those VMs first."
         exit 1
-    else
-        print_msg success "Network '$SELECTED_NETWORK' is not used by any other VMs. Safe to delete."
     fi
 fi
 
-# Check if VM is running and shut down if necessary
-if virsh dominfo "$VM_NAME" | grep -q "State:.*running"; then
-    print_msg info "VM is running, shutting down..."
-    
-    # Try graceful shutdown first
-    virsh shutdown "$VM_NAME"
-    print_msg info "Shutdown initiated. Waiting for VM to stop (up to 15 seconds)..."
-    
-    # Wait for up to 15 seconds for the VM to shut down with countdown
-    for i in {15..1}; do
-        if ! virsh dominfo "$VM_NAME" 2>/dev/null | grep -q "State:.*running"; then
-            print_msg success "VM gracefully shut down after $((15-i)) seconds"
-            break
-        fi
-        printf "\rWaiting for VM to shut down... %d " $i
-        sleep 1
-    done
-    echo ""
-    
-    # Force shutdown if still running
-    if virsh dominfo "$VM_NAME" 2>/dev/null | grep -q "State:.*running"; then
-        print_msg warning "VM did not shut down gracefully within 15 seconds. Using force stop."
-        virsh destroy "$VM_NAME"
-        print_msg info "VM forcefully stopped"
-    fi
-else
-    print_msg info "VM is already stopped"
-fi
-
-# Check for and delete VM snapshots
-print_msg info "Checking for VM snapshots..."
-
-SNAPSHOT_COUNT=0
-
-# Get snapshot names directly
-SNAPSHOT_NAMES=$(virsh snapshot-list "$VM_NAME" --name 2>/dev/null | grep -v '^$' || echo "")
-
-if [ -n "$SNAPSHOT_NAMES" ]; then
-    # Count snapshots
-    SNAPSHOT_COUNT=$(echo "$SNAPSHOT_NAMES" | wc -l)
-    print_msg info "Found $SNAPSHOT_COUNT snapshot(s) for VM '$VM_NAME'"
-    print_msg info "Deleting snapshots one by one..."
-    
-    # Loop through snapshots and delete them individually
-    echo "$SNAPSHOT_NAMES" | while read -r snap_name; do
-        print_msg info "Deleting snapshot: $snap_name"
-        if ! virsh snapshot-delete "$VM_NAME" --snapshotname "$snap_name"; then
-            print_msg error "Failed to delete snapshot '$snap_name'"
-            print_msg error "VM deletion cannot proceed with snapshots remaining. Exiting script."
-            print_msg info "To manually delete snapshots, use: virsh snapshot-list $VM_NAME && virsh snapshot-delete $VM_NAME --snapshotname <name>"
-            exit 1
-        else
-            print_msg success "Snapshot '$snap_name' deleted successfully"
-        fi
-    done
-    
-    print_msg success "All snapshots deleted successfully"
-else
-    print_msg info "No snapshots found for VM '$VM_NAME'"
-fi
-
-# Get associated disk information
-print_msg info "Analyzing VM disk configuration..."
-VM_DISKS=()
-LINKED_CLONE=false
-BASE_IMAGE=""
-
-# Process all disks to determine configuration
-while read -r disk_target disk_source; do
-    # Skip if source is not a valid file path
-    [ -z "$disk_source" ] || [ "$disk_source" = "-" ] && continue
-    
-    # Add to disk array
-    VM_DISKS+=("$disk_source")
-    
-    # Get disk information and check for backing file
-    if DISK_INFO=$(qemu-img info "$disk_source" 2>/dev/null); then
-        # Check if this disk has a backing file (indicating linked clone)
-        if echo "$DISK_INFO" | grep -qi "backing file"; then
-            LINKED_CLONE=true
-            # Extract the backing file path
-            BASE_IMAGE=$(echo "$DISK_INFO" | grep -oP 'backing file: \K[^\n(]+' | sed 's/^ *//;s/ *$//')
-        fi
-    fi
-done < <(virsh domblklist "$VM_NAME" | tail -n +3 | awk '{print $1, $2}')
-
-# Provide consolidated summary
-if [ ${#VM_DISKS[@]} -eq 0 ]; then
-    print_msg warning "No disk files found for VM '$VM_NAME'"
-elif [ "$LINKED_CLONE" = true ]; then
-    if [ -n "$BASE_IMAGE" ] && [ -f "$BASE_IMAGE" ]; then
-        print_msg info "VM is a linked clone (${#VM_DISKS[@]} disk(s)) with base image: $BASE_IMAGE"
-    else
-        print_msg warning "VM appears to be a linked clone (${#VM_DISKS[@]} disk(s)) but base image not found: $BASE_IMAGE"
-    fi
-else
-    print_msg info "VM is a standard VM with ${#VM_DISKS[@]} disk(s)"
-fi
-
-# Get network information (bridge and subnet) for the selected network
+# Network details from the libvirt XML (works for stopped networks too)
+NET_DEFINED=false
+NET_ACTIVE=false
 BRIDGE_NAME=""
 BRIDGE_SUBNET=""
-if [ -n "$SELECTED_NETWORK" ] && [ "$SKIP_NETWORK_CLEANUP" != true ]; then
-    print_msg info "Getting network bridge and subnet information..."
-    
-    # Get bridge name directly from virsh net-info
-    if BRIDGE_NAME=$(virsh net-info "$SELECTED_NETWORK" 2>/dev/null | awk '/Bridge:/ && $2 != "-" {print $2}'); then
-        # Get bridge subnet using a single efficient command
-        if [ -n "$BRIDGE_NAME" ]; then
-            BRIDGE_SUBNET=$(ip -4 addr show dev "$BRIDGE_NAME" 2>/dev/null | awk '/inet / {
-                ip = $2
-                split(ip, parts, "/")
-                if (parts[2] == "24") {
-                    split(parts[1], octets, ".")
-                    print octets[1] "." octets[2] "." octets[3] ".0/24"
-                } else {
-                    print ip
-                }
-            }')
-            print_msg info "Network bridge: $BRIDGE_NAME, subnet: $BRIDGE_SUBNET"
+if [ -n "$NETWORK" ] && [ "$SKIP_NETWORK" = false ]; then
+    if virsh net-info "$NETWORK" &>/dev/null; then
+        NET_DEFINED=true
+        NET_INFO=$(virsh net-info "$NETWORK")
+        if grep -qE '^Active:[[:space:]]+yes' <<< "$NET_INFO"; then
+            NET_ACTIVE=true
         fi
-    else
-        print_msg warning "Could not get bridge information for network '$SELECTED_NETWORK'"
-    fi
-fi
-
-# Step 1: Delete the VM
-echo ""
-print_msg info "----- STEP 1: Deleting VM -----"
-
-# Handle VM deletion based on disk configuration
-if [ "$LINKED_CLONE" = true ]; then
-    # For linked clones, undefine VM and manually handle disk deletion
-    print_msg info "Removing linked clone VM and disks (preserving base image)..."
-    
-    if ! virsh undefine "$VM_NAME"; then
-        print_msg error "Failed to undefine VM. Unable to continue."
-        exit 1
-    fi
-    
-    # Manually delete only the linked clone disk files
-    for disk in "${VM_DISKS[@]}"; do
-        if [ -f "$disk" ] && [ "$disk" != "$BASE_IMAGE" ]; then
-            if rm -f "$disk"; then
-                print_msg success "Removed linked clone disk: $disk"
-            else
-                print_msg error "Failed to delete disk file: $disk"
-            fi
-        fi
-    done
-else
-    # For standard VMs, try to remove VM and all storage in one operation
-    print_msg info "Removing VM and all associated disks..."
-    
-    if ! virsh undefine "$VM_NAME" --remove-all-storage 2>/dev/null; then
-        print_msg warning "Bulk removal failed, using alternative method..."
-        
-        if ! virsh undefine "$VM_NAME"; then 
-            print_msg error "Failed to undefine VM. Unable to continue."
+        NET_XML=$(virsh net-dumpxml "$NETWORK")
+        BRIDGE_NAME=$(sed -nE "s/.*<bridge name='([^']+)'.*/\1/p" <<< "$NET_XML" | head -n1)
+        if [ -n "$BRIDGE_NAME" ] && [[ ! "$BRIDGE_NAME" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+            print_msg error "Unexpected bridge name '$BRIDGE_NAME', refusing to continue"
             exit 1
         fi
-        
-        # Manually delete disk files
-        for disk in "${VM_DISKS[@]}"; do
-            if [ -f "$disk" ]; then
-                if rm -f "$disk"; then
-                    print_msg success "Removed disk: $disk"
-                else
-                    print_msg error "Failed to delete disk file: $disk"
-                fi
+        IP_LINE=$(grep -E '<ip ' <<< "$NET_XML" | grep -v "family='ipv6'" | head -n1 || true)
+        BRIDGE_IP=$(sed -nE "s/.*address='([0-9.]+)'.*/\1/p" <<< "$IP_LINE")
+        NETMASK=$(sed -nE "s/.*netmask='([0-9.]+)'.*/\1/p" <<< "$IP_LINE")
+        PREFIX=$(sed -nE "s/.*prefix='([0-9]+)'.*/\1/p" <<< "$IP_LINE")
+        if [ -n "$BRIDGE_IP" ]; then
+            if [ -z "$NETMASK" ]; then
+                NETMASK=$(prefix_to_mask "${PREFIX:-24}")
             fi
-        done
+            BRIDGE_SUBNET=$(get_subnet "$BRIDGE_IP" "$NETMASK")
+        fi
     else
-        print_msg success "VM and disks removed successfully"
+        print_msg warning "Network '$NETWORK' is referenced by the VM but not defined in libvirt"
     fi
 fi
 
-print_msg success "VM deletion completed"
-
-
-# Step 2: Delete the network if one was found and not skipped
-echo ""
-if [ -n "$SELECTED_NETWORK" ] && [ "$SKIP_NETWORK_CLEANUP" != true ]; then
-    print_msg info "----- STEP 2: Deleting Network -----"
-    
-    # Check if network is still active before proceeding
-    NETWORK_ACTIVE=false
-    if virsh net-info "$SELECTED_NETWORK" &>/dev/null; then
-        # Get network state
-        NET_STATE=$(virsh net-info "$SELECTED_NETWORK" | grep "Active:" | awk '{print $2}')
-        
-        if [ "$NET_STATE" = "yes" ]; then
-            NETWORK_ACTIVE=true
-            
-            # Store network-related info for DHCP cleanup later
-            # Store PID before destroying the network
-            if [ -f "/var/run/libvirt/network/dnsmasq-$SELECTED_NETWORK.pid" ]; then
-                DNSMASQ_PID=$(cat "/var/run/libvirt/network/dnsmasq-$SELECTED_NETWORK.pid" 2>/dev/null || echo "")
-                print_msg info "Saved dnsmasq PID for cleanup: $DNSMASQ_PID"
-            fi
-            
-            # Stop the network if it's active
-            print_msg info "Stopping network '$SELECTED_NETWORK'..."
-            if virsh net-destroy "$SELECTED_NETWORK"; then
-                print_msg success "Network stopped successfully"
-            else
-                print_msg warning "Could not stop network, it may already be inactive"
-                NETWORK_ACTIVE=false
-            fi
-        fi
-        
-        # Disable autostart
-        print_msg info "Disabling network autostart..."
-        virsh net-autostart --disable "$SELECTED_NETWORK" || true
-        
-        # Undefine the network
-        print_msg info "Undefining network '$SELECTED_NETWORK'..."
-        if virsh net-undefine "$SELECTED_NETWORK"; then
-            print_msg success "Network undefined successfully"
-        else
-            print_msg warning "Could not undefine network, continuing anyway"
-        fi
-    else
-        print_msg warning "Network '$SELECTED_NETWORK' is not defined in libvirt, skipping network deletion"
-    fi
-    
-    # Remove XML file if it still exists
-    XML_FILE="/etc/libvirt/qemu/networks/$SELECTED_NETWORK.xml"
-    if [ -f "$XML_FILE" ]; then
-        print_msg info "Removing network XML file: $XML_FILE"
-        if rm -f "$XML_FILE"; then
-            print_msg success "Network XML file removed"
-        else
-            print_msg warning "Could not remove XML file"
-        fi
-    fi
-    
-    print_msg success "Network deletion completed"
-
-    # Step 3: Clean up UFW rules
-    echo ""
-    print_msg info "----- STEP 3: Cleaning up UFW rules -----"
-    
-    # Check if UFW is active
-    if ! ufw status &>/dev/null || ! ufw status | grep -q "Status: active"; then
-        print_msg info "UFW is not active, skipping firewall rule cleanup"
-    else
-        # Debug: Log complete UFW status for diagnostics
-        print_msg info "Complete UFW status for diagnostics:"
-        ufw status numbered 2>&1 | tee -a "$LOG_FILE" || print_msg warning "Could not get UFW status"
-    
-        # Create precise patterns of unique identifiers for matching
-        BRIDGE_PATTERN=""
-        SUBNET_PATTERN=""
-        NETWORK_PATTERN=""
-        
-        if [ -n "$BRIDGE_NAME" ]; then
-            # Add word boundaries to avoid partial matches
-            BRIDGE_PATTERN="\\b$BRIDGE_NAME\\b"
-            echo "[INFO] Using bridge pattern for matching: $BRIDGE_PATTERN" >> "$LOG_FILE"
-        fi
-        
-        if [ -n "$BRIDGE_SUBNET" ]; then
-            # Escape dots in subnet for regex
-            SUBNET_PATTERN=$(echo "$BRIDGE_SUBNET" | sed 's/\./\\./g')
-            echo "[INFO] Using subnet pattern for matching: $SUBNET_PATTERN" >> "$LOG_FILE"
-        fi
-        
-        if [ -n "$SELECTED_NETWORK" ]; then
-            # Add word boundaries for network name
-            NETWORK_PATTERN="\\b$SELECTED_NETWORK\\b"
-            echo "[INFO] Using network pattern for matching: $NETWORK_PATTERN" >> "$LOG_FILE"
-        fi
-        
-        # Capture UFW rules in a more robust way
-        print_msg info "Getting UFW rules..."
-        ALL_UFW_RULES=$(ufw status numbered 2>/dev/null) || {
-            print_msg warning "Error getting UFW status, will try alternative approach"
-            ALL_UFW_RULES=$(cat /etc/ufw/user.rules 2>/dev/null) || {
-                print_msg error "Could not access UFW rules, skipping UFW cleanup"
-                # Using "exit 1" here would terminate the script, use "false" instead
-                false
-            }
-        }
-        
-        # Only continue if there's UFW rules
-        if [ -n "$ALL_UFW_RULES" ]; then
-            # Manually parse rules line by line with proper error handling
-            print_msg info "Parsing UFW rules for deletion..."
-            RULE_NUMS_TO_DELETE=()
-            
-            while IFS= read -r rule; do
-                # Skip headers and empty lines
-                if [[ "$rule" == *"Status:"* || "$rule" == *"--"* || -z "$rule" ]]; then
-                    continue
-                fi
-                
-                # Extract rule number
-                RULE_NUM=$(echo "$rule" | grep -oP '^\[\K[0-9]+(?=\])' || echo "")
-                if [ -z "$RULE_NUM" ]; then continue; fi
-                
-                RULE_TEXT=$(echo "$rule" | cut -d ']' -f2- | sed 's/^[[:space:]]*//' || echo "")
-                if [ -z "$RULE_TEXT" ]; then continue; fi
-                
-                echo "[INFO] Examining rule #$RULE_NUM: $RULE_TEXT" >> "$LOG_FILE"
-                
-                # Match patterns
-                SHOULD_DELETE=false
-                
-                if [ -n "$BRIDGE_PATTERN" ] && echo "$RULE_TEXT" | grep -qE "$BRIDGE_PATTERN"; then
-                    echo "[INFO]   - Bridge pattern matched" >> "$LOG_FILE"
-                    SHOULD_DELETE=true
-                fi
-                
-                if [ -n "$SUBNET_PATTERN" ] && echo "$RULE_TEXT" | grep -qE "$SUBNET_PATTERN"; then
-                    echo "[INFO]   - Subnet pattern matched" >> "$LOG_FILE"
-                    SHOULD_DELETE=true
-                fi
-                
-                if [ -n "$NETWORK_PATTERN" ] && echo "$RULE_TEXT" | grep -qE "$NETWORK_PATTERN"; then
-                    echo "[INFO]   - Network pattern matched" >> "$LOG_FILE"
-                    SHOULD_DELETE=true
-                fi
-                
-                if [ "$SHOULD_DELETE" = true ]; then
-                    print_msg info "  - Rule #$RULE_NUM will be deleted"
-                    RULE_NUMS_TO_DELETE+=("$RULE_NUM")
-                else
-                    print_msg info "  - Rule #$RULE_NUM does not match criteria, keeping"
-                fi
-            done < <(echo "$ALL_UFW_RULES")
-            
-            # Sort rule numbers in reverse order (important for UFW)
-            if [ ${#RULE_NUMS_TO_DELETE[@]} -gt 0 ]; then
-                print_msg info "Sorting ${#RULE_NUMS_TO_DELETE[@]} rules for deletion in reverse order..."
-                IFS=$'\n' SORTED_NUMS=($(sort -rn <<<"${RULE_NUMS_TO_DELETE[*]}"))
-                unset IFS
-                
-                # Delete rules one by one
-                for rule_num in "${SORTED_NUMS[@]}"; do
-                    print_msg info "Deleting UFW rule #$rule_num..."
-                    # Use yes command to handle confirmation prompts
-                    yes | ufw delete "$rule_num" 2>&1 | tee -a "$LOG_FILE" || {
-                        print_msg warning "Error deleting UFW rule #$rule_num, trying without confirmation"
-                        ufw --force delete "$rule_num" 2>&1 | tee -a "$LOG_FILE" || {
-                            print_msg error "Failed to delete UFW rule #$rule_num"
-                        }
-                    }
-                done
-                
-                print_msg success "UFW rules cleanup completed"
-            else
-                print_msg info "No UFW rules found matching the deletion criteria"
-            fi
-        else
-            print_msg warning "Could not obtain UFW rules, skipping UFW cleanup"
-        fi
-    fi
-
-    # Step 4: Check for DHCP leases
-    echo ""
-    print_msg info "----- STEP 4: Cleaning up DHCP leases -----"
-    
-    LEASE_FILES=$(find /var/lib/libvirt/dnsmasq/ -name "$SELECTED_NETWORK.*" 2>/dev/null) || true
-    
-    if [ -z "$LEASE_FILES" ]; then
-        print_msg info "No DHCP lease files found"
-    else
-        print_msg info "Found DHCP lease files to clean up:"
-        echo "$LEASE_FILES" | while read -r file; do
-            echo "  - $file"
-        done
-        
-        # DHCP lease file cleanup
-        # Only try to reload dnsmasq if network was active when started
-        if [ "$NETWORK_ACTIVE" = true ] && [ -n "$DNSMASQ_PID" ]; then
-            print_msg info "Checking if dnsmasq process is still running..."
-            if kill -0 "$DNSMASQ_PID" 2>/dev/null; then
-                print_msg info "Attempting to reload dnsmasq configuration..."
-                if kill -HUP "$DNSMASQ_PID" 2>/dev/null; then
-                    print_msg success "Reloaded dnsmasq configuration"
-                else
-                    print_msg warning "Failed to reload dnsmasq. Process exists but may be unresponsive."
-                fi
-            else
-                print_msg info "DHCP service already stopped, proceeding with lease file removal"
-            fi
-        else
-            print_msg info "Network was already inactive, proceeding with lease file removal"
-        fi
-        
-        # Now safe to remove lease files
-        for file in $LEASE_FILES; do
-            print_msg info "Removing lease file: $file"
-            if rm -f "$file"; then
-                print_msg success "Lease file removed: $file"
-            else
-                print_msg warning "Could not remove lease file: $file"
-            fi
-        done
-    fi
-    
-    print_msg success "DHCP lease cleanup completed"
-else
-    if [ "$SKIP_NETWORK_CLEANUP" = true ]; then
-        print_msg info "Network cleanup was skipped as configured"
-    else
-        print_msg info "No dedicated network found for this VM, skipping network-related cleanup steps"
-    fi
+# Patterns used to find this network's UFW rules (boundaries stop virbr1 matching virbr10)
+PAT_BRIDGE=""
+PAT_NET=""
+PAT_SUBNET=""
+if [ -n "$BRIDGE_NAME" ]; then
+    PAT_BRIDGE="(^|[^A-Za-z0-9_-])$(ere_escape "$BRIDGE_NAME")([^A-Za-z0-9_-]|\$)"
+fi
+if [ -n "$NETWORK" ] && [ "$SKIP_NETWORK" = false ]; then
+    PAT_NET="(^|[^A-Za-z0-9_-])$(ere_escape "$NETWORK")([^A-Za-z0-9_-]|\$)"
+fi
+if [ -n "$BRIDGE_SUBNET" ]; then
+    PAT_SUBNET="(^|[^0-9.])$(ere_escape "$BRIDGE_SUBNET")([^0-9]|\$)"
 fi
 
-# Final verification and summary
-echo ""
-print_msg info "----- Cleanup Summary and Verification -----"
-
-# Collect verification results
-VERIFICATION_ISSUES=()
-SUMMARY_ITEMS=()
-
-# Verify VM deletion
-if virsh dominfo "$VM_NAME" &>/dev/null; then
-    VERIFICATION_ISSUES+=("VM '$VM_NAME' still exists")
-else
-    SUMMARY_ITEMS+=("VM '$VM_NAME' deleted successfully")
-    if [ "$SNAPSHOT_COUNT" -gt 0 ]; then
-        SUMMARY_ITEMS+=("$SNAPSHOT_COUNT snapshot(s) removed")
-    fi
-fi
-
-# Verify network deletion if applicable
-if [ -n "$SELECTED_NETWORK" ] && [ "$SKIP_NETWORK_CLEANUP" != true ]; then
-    if virsh net-info "$SELECTED_NETWORK" &>/dev/null; then
-        VERIFICATION_ISSUES+=("Network '$SELECTED_NETWORK' still exists")
-    else
-        SUMMARY_ITEMS+=("Network '$SELECTED_NETWORK' and bridge removed")
-        SUMMARY_ITEMS+=("UFW rules and DHCP leases cleaned up")
-    fi
-elif [ "$SKIP_NETWORK_CLEANUP" = true ]; then
-    SUMMARY_ITEMS+=("Network cleanup skipped (default/shared network)")
-fi
-
-# Verify disk deletion and check for orphans
-DISK_ISSUES=()
-for disk in "${VM_DISKS[@]}"; do
-    # Skip base image for linked clones
-    if [ "$LINKED_CLONE" = true ] && [ "$disk" = "$BASE_IMAGE" ]; then
+# Disks: only .qcow2 disk images inside the images directory are deleted
+DISKS_DELETE=()
+DISK_BACKING=()
+KEEP_FILES=()
+while read -r d_type d_device d_target d_source; do
+    if [ -z "${d_source:-}" ] || [ "$d_source" = "-" ]; then
         continue
     fi
-    if [ -f "$disk" ]; then
-        DISK_ISSUES+=("$disk")
+    if [ "$d_type" != "file" ] || [ "$d_device" != "disk" ]; then
+        KEEP_FILES+=("$d_source (device type: $d_device)")
+        continue
+    fi
+    resolved=$(realpath -m -- "$d_source")
+    if [[ "$resolved" != "$IMAGES_DIR"/*.qcow2 ]]; then
+        KEEP_FILES+=("$d_source (not a .qcow2 file inside $IMAGES_DIR)")
+        continue
+    fi
+    DISKS_DELETE+=("$resolved")
+    backing=$(qemu-img info --force-share "$resolved" 2>/dev/null | sed -n 's/^backing file: //p' | sed 's/ (actual path:.*//' | head -n1)
+    DISK_BACKING+=("${backing:-}")
+done < <(virsh domblklist --details "$VM_NAME" 2>/dev/null | tail -n +3)
+
+# Refuse if another VM uses one of these disks, or has a disk that is backed by one of them
+for other in "${OTHER_VMS[@]}"; do
+    while read -r o_type o_device o_target o_source; do
+        if [ "${o_device:-}" != "disk" ] || [ -z "${o_source:-}" ] || [ "$o_source" = "-" ]; then
+            continue
+        fi
+        o_backing=$(qemu-img info --force-share "$o_source" 2>/dev/null | sed -n 's/^backing file: //p' | sed 's/ (actual path:.*//' | head -n1)
+        for disk in "${DISKS_DELETE[@]}"; do
+            if [ "$o_source" = "$disk" ] || [ "${o_backing:-}" = "$disk" ]; then
+                print_msg error "VM '$other' depends on '$disk' (shared disk or linked clone). Delete '$other' first."
+                exit 1
+            fi
+        done
+    done < <(virsh domblklist --details "$other" 2>/dev/null | tail -n +3)
+done
+
+# Snapshots
+mapfile -t SNAPSHOTS < <(virsh snapshot-list "$VM_NAME" --name 2>/dev/null | sed '/^$/d')
+
+# UFW rules
+UFW_ACTIVE=false
+UFW_MATCH_NUMS=()
+UFW_MATCH_TEXT=()
+if [ -n "$NETWORK" ] && [ "$SKIP_NETWORK" = false ]; then
+    if ufw status 2>/dev/null | grep -q '^Status: active'; then
+        UFW_ACTIVE=true
+        collect_ufw_rules
+    fi
+fi
+
+# -------------------------------------------------------------------------------
+# Show what will happen and ask for confirmation
+
+say ""
+say "================ The following will be PERMANENTLY deleted ================"
+say "VM: $VM_NAME (state: $VM_STATE)"
+if [ "$VM_STATE" != "shut off" ]; then
+    say "  - the VM is not stopped and will be shut down first"
+fi
+
+if [ ${#SNAPSHOTS[@]} -gt 0 ]; then
+    say "Snapshots (${#SNAPSHOTS[@]}):"
+    for s in "${SNAPSHOTS[@]}"; do
+        say "  - $s"
+    done
+fi
+
+say "Disk files:"
+if [ ${#DISKS_DELETE[@]} -eq 0 ]; then
+    say "  (none)"
+fi
+for i in "${!DISKS_DELETE[@]}"; do
+    say "  - ${DISKS_DELETE[$i]}"
+    if [ -n "${DISK_BACKING[$i]}" ]; then
+        say "      linked clone, the base image is kept: ${DISK_BACKING[$i]}"
     fi
 done
 
-# Check for orphaned files
-if [ "$LINKED_CLONE" = true ] && [ -n "$BASE_IMAGE" ]; then
-    ORPHANED_FILES=$(find /var/lib/libvirt/images/ -name "*${VM_NAME}*" 2>/dev/null | grep -v "$BASE_IMAGE" || true)
-else
-    ORPHANED_FILES=$(find /var/lib/libvirt/images/ -name "*${VM_NAME}*" 2>/dev/null || true)
+if [ ${#KEEP_FILES[@]} -gt 0 ]; then
+    say "Files that will NOT be deleted:"
+    for f in "${KEEP_FILES[@]}"; do
+        say "  - $f"
+    done
 fi
 
-# Report disk status
-if [ ${#DISK_ISSUES[@]} -gt 0 ] || [ -n "$ORPHANED_FILES" ]; then
-    if [ ${#DISK_ISSUES[@]} -gt 0 ]; then
-        VERIFICATION_ISSUES+=("${#DISK_ISSUES[@]} disk file(s) still exist")
-    fi
-    if [ -n "$ORPHANED_FILES" ]; then
-        ORPHAN_COUNT=$(echo "$ORPHANED_FILES" | wc -l)
-        VERIFICATION_ISSUES+=("$ORPHAN_COUNT orphaned file(s) found")
-    fi
-else
-    if [ "$LINKED_CLONE" = true ]; then
-        SUMMARY_ITEMS+=("Linked clone disks removed (base image preserved)")
+if [ -n "$NETWORK" ] && [ "$SKIP_NETWORK" = false ]; then
+    say "Network: $NETWORK"
+    say "  - bridge: ${BRIDGE_NAME:-unknown}, subnet: ${BRIDGE_SUBNET:-unknown}, state: $([ "$NET_ACTIVE" = true ] && echo running || echo stopped)"
+    say "  - the network will be stopped and undefined, leftover dnsmasq files removed"
+    if [ "$UFW_ACTIVE" = true ]; then
+        if [ ${#UFW_MATCH_NUMS[@]} -gt 0 ]; then
+            say "UFW rules (${#UFW_MATCH_NUMS[@]}):"
+            for i in "${!UFW_MATCH_NUMS[@]}"; do
+                say "  - [${UFW_MATCH_NUMS[$i]}] ${UFW_MATCH_TEXT[$i]}"
+            done
+        else
+            say "UFW rules: none found for this network"
+        fi
     else
-        SUMMARY_ITEMS+=("All disk files removed")
+        say "UFW rules: UFW is not active, rules are not touched"
     fi
+elif [ "$SKIP_NETWORK" = true ]; then
+    say "Network: nothing will be deleted (default network or no libvirt network)"
+fi
+say "============================================================================"
+say ""
+
+read -r -p "Type the VM name ($VM_NAME) to confirm, anything else cancels: " ANSWER
+echo "Confirmation answer: $ANSWER" >> "$LOG_FILE"
+if [ "$ANSWER" != "$VM_NAME" ]; then
+    print_msg info "Cancelled, nothing was deleted"
+    exit 0
 fi
 
-# Present consolidated results
-if [ ${#VERIFICATION_ISSUES[@]} -gt 0 ]; then
-    print_msg warning "Cleanup completed with issues:"
-    for issue in "${VERIFICATION_ISSUES[@]}"; do
-        print_msg warning "- $issue"
-    done
-    if [ -n "$ORPHANED_FILES" ]; then
-        print_msg info "Orphaned files found:"
-        echo "$ORPHANED_FILES" | while read -r file; do
-            print_msg info "  - $file"
-        done
-    fi
-else
-    print_msg success "Cleanup completed successfully!"
-    for item in "${SUMMARY_ITEMS[@]}"; do
-        print_msg success "- $item"
-    done
-fi
-
-# Add preserved base image information if applicable
-if [ "$LINKED_CLONE" = true ]; then
-    print_msg info "- Base image preserved: $BASE_IMAGE"
-fi
+# -------------------------------------------------------------------------------
+# Step 1: stop the VM
 
 echo ""
+print_msg info "----- STEP 1: Stopping the VM -----"
+VM_STATE=$(virsh domstate "$VM_NAME" 2>/dev/null || echo "unknown")
+if [ "$VM_STATE" = "shut off" ]; then
+    print_msg info "VM is already stopped"
+else
+    if [ "$VM_STATE" = "running" ]; then
+        print_msg info "Requesting a graceful shutdown (waiting up to 30 seconds)..."
+        virsh shutdown "$VM_NAME" >> "$LOG_FILE" 2>&1 || true
+        for ((i = 0; i < 30; i++)); do
+            if [ "$(virsh domstate "$VM_NAME" 2>/dev/null)" = "shut off" ]; then
+                break
+            fi
+            sleep 1
+        done
+    fi
+    if [ "$(virsh domstate "$VM_NAME" 2>/dev/null)" != "shut off" ]; then
+        print_msg warning "VM did not shut down gracefully, forcing it off"
+        if ! virsh destroy "$VM_NAME" >> "$LOG_FILE" 2>&1; then
+            print_msg error "Could not stop the VM, nothing was deleted"
+            exit 1
+        fi
+    fi
+    print_msg success "VM stopped"
+fi
+
+# -------------------------------------------------------------------------------
+# Step 2: snapshots
+
+if [ ${#SNAPSHOTS[@]} -gt 0 ]; then
+    echo ""
+    print_msg info "----- STEP 2: Deleting snapshots -----"
+    for snap in "${SNAPSHOTS[@]}"; do
+        if virsh snapshot-delete "$VM_NAME" "$snap" >> "$LOG_FILE" 2>&1; then
+            print_msg success "Snapshot '$snap' deleted"
+        else
+            print_msg error "Failed to delete snapshot '$snap', stopping before the VM is removed"
+            exit 1
+        fi
+    done
+fi
+
+# -------------------------------------------------------------------------------
+# Step 3: VM and disks
+
+echo ""
+print_msg info "----- STEP 3: Deleting the VM and its disks -----"
+if ! OUT=$(virsh undefine "$VM_NAME" --managed-save --snapshots-metadata 2>&1); then
+    # A UEFI VM also needs --nvram
+    if ! OUT=$(virsh undefine "$VM_NAME" --managed-save --snapshots-metadata --nvram 2>&1); then
+        print_msg error "Failed to undefine VM: $OUT"
+        exit 1
+    fi
+fi
+print_msg success "VM undefined"
+
+for disk in "${DISKS_DELETE[@]}"; do
+    if [ -f "$disk" ]; then
+        if rm -f -- "$disk"; then
+            print_msg success "Removed disk: $disk"
+        else
+            print_msg error "Failed to delete disk: $disk"
+        fi
+    fi
+done
+
+# -------------------------------------------------------------------------------
+# Step 4: network
+
+if [ -n "$NETWORK" ] && [ "$SKIP_NETWORK" = false ]; then
+    echo ""
+    print_msg info "----- STEP 4: Deleting the network -----"
+    if [ "$NET_DEFINED" = true ]; then
+        if [ "$NET_ACTIVE" = true ]; then
+            if virsh net-destroy "$NETWORK" >> "$LOG_FILE" 2>&1; then
+                print_msg success "Network stopped (the libvirt hook removes its FORWARD rules)"
+            else
+                print_msg warning "Could not stop network '$NETWORK'"
+            fi
+        fi
+        virsh net-autostart --disable "$NETWORK" >> "$LOG_FILE" 2>&1 || true
+        if OUT=$(virsh net-undefine "$NETWORK" 2>&1); then
+            print_msg success "Network undefined"
+        else
+            print_msg warning "Could not undefine network: $OUT"
+        fi
+    else
+        print_msg info "Network is not defined in libvirt, nothing to remove"
+    fi
+
+    # Leftover dnsmasq files (named after the network and after the bridge)
+    if ! virsh net-info "$NETWORK" &>/dev/null; then
+        for f in "$DNSMASQ_DIR/$NETWORK.conf" "$DNSMASQ_DIR/$NETWORK.hostsfile" "$DNSMASQ_DIR/$NETWORK.addnhosts"; do
+            if [ -f "$f" ]; then
+                if rm -f -- "$f"; then
+                    print_msg success "Removed leftover file: $f"
+                else
+                    print_msg warning "Could not remove: $f"
+                fi
+            fi
+        done
+        if [ -n "$BRIDGE_NAME" ] && ! bridge_used_by_defined_network "$BRIDGE_NAME"; then
+            for f in "$DNSMASQ_DIR/$BRIDGE_NAME.macs" "$DNSMASQ_DIR/$BRIDGE_NAME.status"; do
+                if [ -f "$f" ]; then
+                    if rm -f -- "$f"; then
+                        print_msg success "Removed leftover file: $f"
+                    else
+                        print_msg warning "Could not remove: $f"
+                    fi
+                fi
+            done
+        fi
+    fi
+
+    # ---------------------------------------------------------------------------
+    # Step 5: UFW rules (collected again so the rule numbers are current)
+
+    echo ""
+    print_msg info "----- STEP 5: Removing UFW rules -----"
+    if [ "$UFW_ACTIVE" = false ]; then
+        print_msg info "UFW is not active, skipping"
+    else
+        collect_ufw_rules
+        if [ ${#UFW_MATCH_NUMS[@]} -eq 0 ]; then
+            print_msg info "No UFW rules found for this network"
+        else
+            # Delete from the highest number down, so the remaining numbers stay valid
+            mapfile -t SORTED_NUMS < <(printf '%s\n' "${UFW_MATCH_NUMS[@]}" | sort -rn)
+            for n in "${SORTED_NUMS[@]}"; do
+                if ufw --force delete "$n" >> "$LOG_FILE" 2>&1; then
+                    print_msg success "Deleted UFW rule #$n"
+                else
+                    print_msg error "Failed to delete UFW rule #$n"
+                fi
+            done
+        fi
+    fi
+fi
+
+# -------------------------------------------------------------------------------
+# Verification
+
+echo ""
+print_msg info "----- Verification -----"
+ISSUES=()
+
+if virsh dominfo "$VM_NAME" &>/dev/null; then
+    ISSUES+=("VM '$VM_NAME' still exists")
+fi
+
+for disk in "${DISKS_DELETE[@]}"; do
+    if [ -f "$disk" ]; then
+        ISSUES+=("disk file still exists: $disk")
+    fi
+done
+
+if [ -n "$NETWORK" ] && [ "$SKIP_NETWORK" = false ]; then
+    if virsh net-info "$NETWORK" &>/dev/null; then
+        ISSUES+=("network '$NETWORK' still exists")
+    fi
+    if [ -f "/etc/libvirt/qemu/networks/$NETWORK.xml" ]; then
+        ISSUES+=("network definition still present: /etc/libvirt/qemu/networks/$NETWORK.xml")
+    fi
+
+    if [ "$UFW_ACTIVE" = true ]; then
+        collect_ufw_rules
+        if [ ${#UFW_MATCH_NUMS[@]} -gt 0 ]; then
+            ISSUES+=("${#UFW_MATCH_NUMS[@]} UFW rule(s) for this network remain (check: sudo ufw status numbered)")
+        fi
+    fi
+
+    if [ -n "$BRIDGE_NAME" ] && command -v iptables &>/dev/null; then
+        IPT_RULES=$(iptables -w -S 2>/dev/null || true)
+        if grep -qE "(^|[^A-Za-z0-9_-])$(ere_escape "$BRIDGE_NAME")([^A-Za-z0-9_-]|\$)" <<< "$IPT_RULES"; then
+            ISSUES+=("iptables rules mentioning $BRIDGE_NAME remain (check: sudo iptables -S | grep $BRIDGE_NAME)")
+        fi
+    fi
+    if [ -n "$BRIDGE_NAME" ] && ip link show "$BRIDGE_NAME" &>/dev/null; then
+        ISSUES+=("bridge interface $BRIDGE_NAME still exists")
+    fi
+fi
+
+if [ ${#ISSUES[@]} -gt 0 ]; then
+    print_msg warning "Cleanup finished with issues:"
+    for issue in "${ISSUES[@]}"; do
+        print_msg warning "- $issue"
+    done
+    exit 1
+fi
+
+print_msg success "Cleanup completed successfully"
+print_msg success "- VM '$VM_NAME' and its disk file(s) removed"
+if [ -n "$NETWORK" ] && [ "$SKIP_NETWORK" = false ]; then
+    print_msg success "- Network '$NETWORK', its UFW rules and leftover files removed"
+fi
+for i in "${!DISKS_DELETE[@]}"; do
+    if [ -n "${DISK_BACKING[$i]}" ]; then
+        print_msg info "- Base image preserved: ${DISK_BACKING[$i]}"
+    fi
+done
 
 exit 0
